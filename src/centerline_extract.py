@@ -16,13 +16,10 @@ import math
 
 
 def binarize(pixels, width, height, threshold=128):
-    mask = [bytearray(width) for _ in range(height)]
-    for y in range(height):
-        row = pixels[y]
-        mrow = mask[y]
-        for x in range(width):
-            mrow[x] = 1 if row[x] < threshold else 0
-    return mask
+    # bytes.translate runs at C speed — one table lookup per pixel instead
+    # of a Python-level comparison per pixel.
+    table = bytes(1 if v < threshold else 0 for v in range(256))
+    return [bytearray(pixels[y]).translate(table) for y in range(height)]
 
 # Tính toán biến đổi khoảng cách chamfer 3-4 hai lần ( thẳng cost 3, chéo cost 4). 
 # Trả về một mảng 2D dt, trong đó dt[y][x] là khoảng cách chamfer 
@@ -32,41 +29,44 @@ def chamfer_dt(mask, width, height):
     1/3 pixel (divide by 3 to get approximate euclidean pixels)."""
     INF = float('inf')
     w, h = width, height
-    dt = [[INF] * w for _ in range(h)]
-    for y in range(h):
-        for x in range(w):
-            if mask[y][x] == 0:
-                dt[y][x] = 0.0
-    for y in range(h):
-        for x in range(w): # từ trên xuống dưới, từ trái sang phải
-            if mask[y][x] == 0:
-                continue
-            best = dt[y][x]
-            if y > 0:
-                if x > 0 and dt[y - 1][x - 1] + 4 < best: # trên trái ( đi chéo )
-                    best = dt[y - 1][x - 1] + 4
-                if dt[y - 1][x] + 3 < best: # trên ( đi thẳng )
-                    best = dt[y - 1][x] + 3
-                if x + 1 < w and dt[y - 1][x + 1] + 4 < best: # trên phải ( đi chéo )
-                    best = dt[y - 1][x + 1] + 4
-            if x > 0 and dt[y][x - 1] + 3 < best: # trái ( đi thẳng )
-                best = dt[y][x - 1] + 3
-            dt[y][x] = best
+    # nền trắng = 0.0 ngay từ đầu; chỉ pixel đen mang INF chờ được lan truyền
+    dt = [[INF if m else 0.0 for m in mask[y]] for y in range(h)]
+    for y in range(h): # từ trên xuống dưới, từ trái sang phải
+        mrow = mask[y]
+        row = dt[y]
+        up = dt[y - 1] if y > 0 else None
+        x = mrow.find(1)  # chỉ duyệt pixel đen, nhảy qua vùng trắng ở tốc độ C
+        while x != -1:
+            best = row[x]
+            if up is not None:
+                if x > 0 and up[x - 1] + 4 < best: # trên trái ( đi chéo )
+                    best = up[x - 1] + 4
+                if up[x] + 3 < best: # trên ( đi thẳng )
+                    best = up[x] + 3
+                if x + 1 < w and up[x + 1] + 4 < best: # trên phải ( đi chéo )
+                    best = up[x + 1] + 4
+            if x > 0 and row[x - 1] + 3 < best: # trái ( đi thẳng )
+                best = row[x - 1] + 3
+            row[x] = best
+            x = mrow.find(1, x + 1)
     for y in range(h - 1, -1, -1): # từ dưới lên trên, từ phải sang trái
-        for x in range(w - 1, -1, -1):
-            if mask[y][x] == 0:
-                continue
-            best = dt[y][x]
-            if y + 1 < h:
-                if dt[y + 1][x] + 3 < best: # dưới ( đi thẳng )
-                    best = dt[y + 1][x] + 3
-                if x + 1 < w and dt[y + 1][x + 1] + 4 < best: # dưới phải ( đi chéo )
-                    best = dt[y + 1][x + 1] + 4
-                if x > 0 and dt[y + 1][x - 1] + 4 < best: # dưới trái ( đi chéo )
-                    best = dt[y + 1][x - 1] + 4
-            if x + 1 < w and dt[y][x + 1] + 3 < best: # phải ( đi thẳng ) 
-                best = dt[y][x + 1] + 3
-            dt[y][x] = best
+        mrow = mask[y]
+        row = dt[y]
+        dn = dt[y + 1] if y + 1 < h else None
+        x = mrow.rfind(1)
+        while x != -1:
+            best = row[x]
+            if dn is not None:
+                if dn[x] + 3 < best: # dưới ( đi thẳng )
+                    best = dn[x] + 3
+                if x + 1 < w and dn[x + 1] + 4 < best: # dưới phải ( đi chéo )
+                    best = dn[x + 1] + 4
+                if x > 0 and dn[x - 1] + 4 < best: # dưới trái ( đi chéo )
+                    best = dn[x - 1] + 4
+            if x + 1 < w and row[x + 1] + 3 < best: # phải ( đi thẳng )
+                best = row[x + 1] + 3
+            row[x] = best
+            x = mrow.rfind(1, 0, x)
     return dt
 
 # Kiểm tra xem pixel (x, y) có phải là biên của mask hay không. 
@@ -103,8 +103,12 @@ def trace_all_contours(mask, width, height):
     contours = []
     
     for y0 in range(h):
-        for x0 in range(w): # tìm kiếm điểm biên đầu tiên chưa được thăm
-            if not _is_boundary(mask, x0, y0, w, h) or visited[y0 * w + x0]:
+        mrow = mask[y0]
+        base = y0 * w
+        x0 = mrow.find(1)  # nhảy thẳng tới pixel đen kế tiếp (C speed), bỏ qua vùng nền trắng
+        while x0 != -1: # tìm kiếm điểm biên đầu tiên chưa được thăm
+            if visited[base + x0] or not _is_boundary(mask, x0, y0, w, h):
+                x0 = mrow.find(1, x0 + 1)
                 continue
             start = (x0, y0)
             contour = [start]
@@ -137,6 +141,7 @@ def trace_all_contours(mask, width, height):
                     break
             if len(contour) >= 10: # Chỉ giữ những đường biên đủ lớn, bỏ các đường biên quá nhỏ.
                 contours.append(contour)
+            x0 = mrow.find(1, x0 + 1)
     return contours
 
 # Tính toán vector tiếp tuyến tại điểm contour[i] 

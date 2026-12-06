@@ -73,24 +73,37 @@ def _bytes_per_pixel(color_type):
     raise PNGDecodeError(f"Unsupported color type: {color_type}")
 
 
-def _to_gray(row, x, color_type):
+def _row_to_gray(row, width, color_type):
+    """Convert one unfiltered scanline to a grayscale bytearray.
+
+    Row-level loops (no per-pixel function call) — this is the hot path:
+    1024x1024 input means a million pixels per image."""
+    gray = bytearray(width)
     if color_type == 0:
-        return row[x]
-    if color_type == 2:
-        off = x * 3
-        return (row[off] + row[off + 1] + row[off + 2]) // 3
-    if color_type == 4:
-        off = x * 2
-        g, a = row[off], row[off + 1]
-        # Composite over white background.
-        return (g * a + 255 * (255 - a)) // 255
-    if color_type == 6:
-        off = x * 4
-        r, g, b, a = row[off], row[off + 1], row[off + 2], row[off + 3]
-        gray = (r + g + b) // 3
-        # Composite over white background.
-        return (gray * a + 255 * (255 - a)) // 255
-    raise PNGDecodeError(f"Unsupported color type: {color_type}")
+        gray[:] = row[:width]
+    elif color_type == 2:
+        off = 0
+        for x in range(width):
+            gray[x] = (row[off] + row[off + 1] + row[off + 2]) // 3
+            off += 3
+    elif color_type == 4:
+        off = 0
+        for x in range(width):
+            g, a = row[off], row[off + 1]
+            # Composite over white background.
+            gray[x] = (g * a + 255 * (255 - a)) // 255
+            off += 2
+    elif color_type == 6:
+        off = 0
+        for x in range(width):
+            a = row[off + 3]
+            g = (row[off] + row[off + 1] + row[off + 2]) // 3
+            # Composite over white background.
+            gray[x] = (g * a + 255 * (255 - a)) // 255
+            off += 4
+    else:
+        raise PNGDecodeError(f"Unsupported color type: {color_type}")
+    return gray
 
 
 def decode_png(filepath):
@@ -155,10 +168,7 @@ def decode_png(filepath):
         filter_type = raw_data[offset]
         raw_scanline = raw_data[offset + 1:offset + stride]
         unfiltered = _unfilter_scanline(filter_type, raw_scanline, prev_scanline, bpp)
-        gray_row = bytearray(width)
-        for x in range(width):
-            gray_row[x] = _to_gray(unfiltered, x, color_type)
-        pixels.append(gray_row)
+        pixels.append(_row_to_gray(unfiltered, width, color_type))
         prev_scanline = unfiltered
 
     return width, height, pixels

@@ -11,20 +11,25 @@ from centerline_extract import binarize, extract_centerline_paths
 from skeleton_graph import (split_on_clearance_jumps, dedupe_paths,
                             prune_covered_fragments, resolve_junctions,
                             finalize_topology, merge_collinear_paths,
-                            plen, dt_at)
+                            trim_junction_drift, plen, dt_at)
 from path_fit import (rdp_simplify, fit_line_if_straight, resample_polyline,
                       smooth_polyline, snap_axis_aligned, remove_spikes)
 from svg_writer import write_svg
+from raster import rasterize_polylines_fast, compute_similarity, densify_polyline
 
 RDP_EPSILON = 2.0
 STRAIGHT_MAX_ERROR = 3.0
 SAMPLE_STEP = 2
 RESAMPLE_SPACING = 4.0
 SMOOTH_WINDOW = 3
+# Final pass: the 4 px resample used for smoothing leaves dense collinear
+# points; a light RDP strips them so straight strokes emit just 2 points
+# (clean node structure when the SVG is edited in Figma/Illustrator).
+FINAL_RDP_EPSILON = 0.75
 
 # ước lượng độ dày nét vẽ gốc hoặc lấy 45 làm gốc
 def estimate_stroke_width(paths, dt, w, h):
-    """Median clearance along centerlines x2 = stroke width of the input shape."""
+    """Upper-quartile (72nd pct) clearance along centerlines x2 = stroke width."""
     clear = sorted(dt_at(dt, x, y, w, h) for p in paths for (x, y) in p)
     if not clear:
         return 45
@@ -32,6 +37,54 @@ def estimate_stroke_width(paths, dt, w, h):
     # the global median, which is pulled down by junction blobs.
     half = clear[int(len(clear) * 0.72)]
     return max(40, min(80, int(round(2.0 * half))))
+
+
+# ── Width calibration: pick the stroke width that best re-draws the mask ──
+_CAL_SIZE = 256  # metric grid (same resolution the scoring suite uses)
+
+
+def _downsample_mask(mask, w, h, size=_CAL_SIZE):
+    grid = bytearray(size * size)
+    for y in range(size):
+        row = mask[y * h // size]
+        base = y * size
+        for x in range(size):
+            if row[x * w // size]:
+                grid[base + x] = 1
+    return grid
+
+
+def calibrate_stroke_width(paths, mask, w, h, initial):
+    """Refine the stroke width by directly optimizing reconstruction IoU
+    against the input mask (reference-independent: uses only the PNG).
+    The clearance percentile gives a good initial guess; junction blobs and
+    cap geometry bias it by a few px, which this search removes. Scoring
+    goes through raster.py — the exact model test_compare.py measures with."""
+    """Tinh chỉnh độ rộng nét bằng cách tối ưu trực tiếp IoU tái tạo so với
+    mask đầu vào (không phụ thuộc reference: chỉ dùng PNG). Percentile
+    clearance cho ước lượng ban đầu tốt; blob junction và hình học đầu nét
+    làm lệch vài px — bước tìm kiếm này khử độ lệch đó. Chấm điểm qua
+    raster.py — đúng mô hình mà test_compare.py dùng để đo."""
+    target = _downsample_mask(mask, w, h)
+    dense = [densify_polyline(p, 1.0) for p in paths]
+
+    def _score(width_px):
+        grid = rasterize_polylines_fast(dense, _CAL_SIZE, _CAL_SIZE,
+                                        width_px * _CAL_SIZE / 1024.0)
+        return compute_similarity(target, grid)[0]
+
+    best_w, best_iou = initial, -1.0
+    for cand in range(max(40, initial - 8), min(80, initial + 8) + 1, 2):
+        iou = _score(cand)
+        if iou > best_iou:
+            best_iou, best_w = iou, cand
+    # thu hẹp bước 1px quanh ứng viên tốt nhất
+    for cand in (best_w - 1, best_w + 1):
+        if 40 <= cand <= 80:
+            iou = _score(cand)
+            if iou > best_iou:
+                best_iou, best_w = iou, cand
+    return best_w, best_iou
 
 
 def process_one(png_path, svg_path, **kwargs):
@@ -60,10 +113,21 @@ def process_one(png_path, svg_path, **kwargs):
     # Cắt đoạn ngắn bị path khác phủ kín — rác dư thừa
     paths = prune_covered_fragments(paths, dt, w, h)
 
+    # Cắt phần đuôi path trôi vào blob junction (clearance cao bất thường)
+    # để bước nối junction gắn lại bằng đoạn thẳng sạch thay vì móc cong.
+    paths = trim_junction_drift(paths, dt, w, h)
+
     if stroke_width is None:
         stroke_width = estimate_stroke_width(paths, dt, w, h)
         print(f"  Estimated stroke width: {stroke_width}")
-        
+
+    # Mảnh ngắn (lọt trong vùng junction) thường cong vẹo do midpoint drift
+    # ở junction góc hẹp — ép thẳng để mối nối sau đó là đoạn thẳng sạch,
+    # thay vì giữ nguyên hình móc chữ S.
+    paths = [fit_line_if_straight(p, max(3.0, 0.18 * plen(p)))
+             if plen(p) < 1.4 * stroke_width else p
+             for p in paths]
+
     # Tại điểm giao nét (junction), quyết định path nào nối vào nào. 
     # cap_clearance = bán kính nét, dùng để nhận diện vùng đỉnh/endcap.
     paths = resolve_junctions(paths, mask, dt, w, h,
@@ -91,12 +155,29 @@ def process_one(png_path, svg_path, **kwargs):
         sp = resample_polyline(sp, spacing) # resample lại path theo khoảng cách spacing (mặc định 4px)
         sp = smooth_polyline(sp, smooth_window) # trung bình trượt window 3 điểm → khử răng cưa
         sp = snap_axis_aligned(sp) # lần 2 — snap lại sau smooth
+        sp = rdp_simplify(sp, FINAL_RDP_EPSILON) # bỏ điểm resample thừa: đoạn thẳng chỉ còn 2 điểm đầu/cuối
         if len(sp) >= 2 and plen(sp) >= 6.0:
             simplified.append(sp)
+
+    # Hiệu chỉnh width lần cuối trên hình học đã đơn giản hoá — chọn width
+    # tái tạo mask tốt nhất (chỉ khi auto, không ghi đè width người dùng chọn).
+    if kwargs.get("stroke_width") is None:
+        stroke_width, cal_iou = calibrate_stroke_width(simplified, mask, w, h, stroke_width)
+        print(f"  Calibrated stroke width: {stroke_width} (recon IoU ~{cal_iou:.3f})")
 
     print(f"  Paths: {len(simplified)}")
     write_svg(svg_path, simplified, w, h, stroke_width)
     print(f"  Written: {svg_path}")
+
+
+def _process_safe(png_path, svg_path, kwargs):
+    """process_one + bắt lỗi per-file, dùng được cho cả serial lẫn Pool worker."""
+    try:
+        process_one(png_path, svg_path, **kwargs)
+    except Exception as e:
+        print(f"  ERROR {os.path.basename(png_path)}: {e}")
+        import traceback
+        traceback.print_exc()
 
 
 def main():
@@ -109,6 +190,9 @@ def main():
     p.add_argument('--smooth-window', type=int, default=SMOOTH_WINDOW)
     p.add_argument('--sample-step', type=int, default=SAMPLE_STEP)
     p.add_argument('--rdp-epsilon', type=float, default=RDP_EPSILON)
+    p.add_argument('--jobs', type=int, default=0,
+                   help='parallel worker processes for batch conversion '
+                        '(0 = auto: one per CPU core, capped at file count; 1 = serial)')
     args = p.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -117,24 +201,29 @@ def main():
         print("No PNGs found in", args.input_dir)
         sys.exit(1)
 
-    print(f"Found {len(pngs)} PNG(s)")
+    kwargs = dict(
+        stroke_width=args.stroke_width,
+        spacing=args.spacing,
+        smooth_window=args.smooth_window,
+        sample_step=args.sample_step,
+        rdp_epsilon=args.rdp_epsilon,
+    )
+    tasks = [(os.path.join(args.input_dir, pf),
+              os.path.join(args.output_dir, os.path.splitext(pf)[0] + '.svg'),
+              kwargs) for pf in pngs]
+    jobs = args.jobs if args.jobs > 0 else min(os.cpu_count() or 1, len(tasks))
+
+    print(f"Found {len(pngs)} PNG(s), {jobs} worker(s)")
     print("=" * 60)
-    for pf in pngs:
-        name = os.path.splitext(pf)[0]
-        try:
-            process_one(
-                os.path.join(args.input_dir, pf),
-                os.path.join(args.output_dir, name + '.svg'),
-                stroke_width=args.stroke_width,
-                spacing=args.spacing,
-                smooth_window=args.smooth_window,
-                sample_step=args.sample_step,
-                rdp_epsilon=args.rdp_epsilon,
-            )
-        except Exception as e:
-            print(f"  ERROR {pf}: {e}")
-            import traceback
-            traceback.print_exc()
+    if jobs > 1 and len(tasks) > 1:
+        # Mỗi ảnh độc lập hoàn toàn -> chia cho nhiều tiến trình.
+        # (log per-file có thể xen kẽ giữa các worker)
+        from multiprocessing import Pool
+        with Pool(jobs) as pool:
+            pool.starmap(_process_safe, tasks)
+    else:
+        for t in tasks:
+            _process_safe(*t)
     print("=" * 60)
     print("Done!")
 

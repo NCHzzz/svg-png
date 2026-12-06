@@ -69,7 +69,6 @@ _PRUNE_COVERAGE_MIN_R = 15.0    # min radius when testing coverage
 _CLOSED_COINCIDE = 3.0          # max start→end gap to declare a loop
 _END_DIR_SPAN = 18.0            # arc length for tangent direction estimation
 _CLUSTER_GAP_BASE = 28.0        # base max gap for endpoint union-find
-_CORNER_TMAX_BASE = 40.0        # base forward limit for corner ray intersection
 _HUB_TMAX_BASE = 40.0           # base forward limit for hub ray intersection
 
 # cap walk (T-connection / cap extension)
@@ -266,6 +265,65 @@ def prune_covered_fragments(paths, dt, w, h, max_len=_PRUNE_MAX_LEN):
     return [p for i, p in enumerate(paths) if keep[i]] # trả về danh sách các path còn lại sau khi loại bỏ các path bị che phủ.
 
 
+def trim_junction_drift(paths, dt, w, h, ratio=1.15):
+    """Trim path ends that drifted into a junction blob.
+
+    Near a shallow-angle junction the clearance rises gradually (no jump for
+    split_on_clearance_jumps to catch), so the last midpoints slide off the
+    arm's medial axis into the junction wedge. Points whose clearance is
+    well above the arm's typical half-width are junction interior, not arm:
+    cut them so junction resolution re-attaches the clean end with a
+    straight join instead of a curled hook.
+    """
+    """Cắt phần đuôi path bị trôi vào blob junction.
+
+    Ở junction góc hẹp, clearance tăng dần (không có cú nhảy để
+    split_on_clearance_jumps bắt), nên các midpoint cuối trượt khỏi trục
+    giữa của nhánh vào nêm junction. Điểm có clearance cao hơn hẳn nửa độ
+    rộng đặc trưng của nhánh tức là ruột junction chứ không phải nhánh:
+    cắt đi để bước nối junction gắn lại đầu sạch bằng đoạn thẳng thay vì
+    móc cong."""
+    # Nửa độ rộng nét toàn cục — chuẩn so sánh khi chính path cũng ngắn/trôi.
+    all_clear = sorted(dt_at(dt, x, y, w, h) for p in paths for (x, y) in p)
+    if not all_clear:
+        return paths
+    global_ref = all_clear[len(all_clear) // 2]
+
+    out = []
+    trimmed = 0
+    for path in paths:
+        if len(path) < 5 or _is_closed(path):
+            out.append(path)
+            continue
+        clear = [dt_at(dt, x, y, w, h) for (x, y) in path]
+        n = len(clear)
+        mid = sorted(clear[n // 4: n - n // 4])
+        own_ref = mid[len(mid) // 2] if mid else global_ref
+        # Path ngắn nằm trọn trong junction tự cho mình ref cao — chặn bằng
+        # chuẩn toàn cục để không tự miễn trừ.
+        ref = min(own_ref, 1.25 * global_ref)
+        limit = ratio * ref
+        max_trim_arc = 2.4 * ref  # tối đa ~1 độ rộng nét mỗi đầu
+
+        a, b = 0, n
+        arc = 0.0
+        while a < b - 3 and clear[a] > limit and arc <= max_trim_arc:
+            arc += math.hypot(path[a + 1][0] - path[a][0],
+                              path[a + 1][1] - path[a][1])
+            a += 1
+        arc = 0.0
+        while b > a + 3 and clear[b - 1] > limit and arc <= max_trim_arc:
+            arc += math.hypot(path[b - 1][0] - path[b - 2][0],
+                              path[b - 1][1] - path[b - 2][1])
+            b -= 1
+        if a > 0 or b < n:
+            trimmed += 1
+        out.append(path[a:b])
+    if trimmed:
+        print(f"  Trimmed junction drift on {trimmed} path end(s)")
+    return out
+
+
 def _is_closed(path):
     """True if path's first and last points are nearly coincident (≈loop)."""
     """True nếu điểm đầu và điểm cuối của đường gần trùng nhau (≈vòng kín)."""
@@ -296,7 +354,7 @@ def _end_dir(path, side, span=_END_DIR_SPAN):
         x, y = path[k]
         arc += math.hypot(x - prev_x, y - prev_y)
         prev_x, prev_y = x, y
-        inside_x, inside_y = inside_x, inside_y
+        inside_x, inside_y = x, y
         if arc >= span:
             break
     dx, dy = bx - inside_x, by - inside_y
@@ -437,12 +495,35 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
         d1 = _end_dir(paths[pi], si)
         d2 = _end_dir(paths[pj], sj)
         gap = math.hypot(xi - xj, yi - yj)
+
+        # Facing ends = smooth continuation (e.g. a loop rejoining its stem
+        # at a shallow angle), NOT a corner. The tangent rays are then near
+        # anti-parallel and their intersection is ill-conditioned — it lands
+        # far off to the side and draws a zigzag. Join through the midpoint.
+        # Hai đầu đối diện nhau = nối tiếp trơn (vd vòng tròn số 6 nhập lại
+        # thân ở góc hẹp), không phải góc gãy. Khi đó hai tia tiếp tuyến gần
+        # đối song, giao điểm bị lệch xa một bên tạo zigzag — nối qua trung
+        # điểm thay vì qua giao điểm.
+        if _facing_score(i, j) > 0.6:
+            mid = ((xi + xj) / 2.0, (yi + yj) / 2.0)
+            _append_end(paths[pi], si, mid)
+            _append_end(paths[pj], sj, mid)
+            resolved.add(i)
+            resolved.add(j)
+            return
+
         corner = None
         # Tìm giao điểm của 2 tia đi ra từ 2 endpoint
         hit = _ray_intersection((xi, yi), d1, (xj, yj), d2)
         if hit is not None:
             t1, t2, cx, cy = hit
-            tmax = 2.5 * gap + _CORNER_TMAX_BASE
+            # A genuine elbow has its corner near the two endpoints. A far
+            # intersection means the tangents are near parallel (ill-conditioned)
+            # — extending there draws a long spike; fall back to midpoint.
+            # Góc gãy thật có đỉnh nằm gần hai endpoint. Giao điểm ở xa nghĩa
+            # là hai tiếp tuyến gần song song — kéo tới đó tạo gai dài,
+            # nên rơi về nối trung điểm.
+            tmax = 1.3 * gap + 12.0
             """
             1. Giao điểm không nằm quá xa.
             2. Giao điểm nằm trong vùng đen của icon.
@@ -455,7 +536,15 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
                     _segment_inside_mask(mask, w, h, xj, yj, cx, cy):
                 corner = (cx, cy)
         if corner is None:
-            corner = ((xi + xj) / 2.0, (yi + yj) / 2.0) # Nếu không tìm được giao điểm, lấy điểm giữa 2 endpoint làm corner
+            # Không facing, không có góc gãy hợp lệ gần đó → đây là junction
+            # góc hẹp (vd chữ Y của số 6). Ép nối midpoint sẽ tạo khuỷu gãy;
+            # để cả hai đầu cho lượt B (probe thẳng theo trục nhánh) xử lý
+            # đúng bản chất hơn.
+            # Not facing and no valid nearby corner → this is a shallow-angle
+            # junction (e.g. the Y of number_6). Forcing a midpoint join
+            # draws a hard elbow; leave both ends for pass B, whose straight
+            # probe extends each arm along its own axis.
+            return
         _append_end(paths[pi], si, corner)
         _append_end(paths[pj], sj, corner)
         resolved.add(i)
@@ -566,15 +655,31 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
 
     # ---- pass B: T-connections and cap extension --------------------------
     # ---- lượt B: xử lý endpoint còn dư, nối T-shape hoặc kéo dài cap -------------------------
-    # Registry of all current path points for T-hit tests.
-    # Sổ đăng ký tất cả điểm đường hiện tại cho kiểm tra va chạm chữ T.
+    # Registry of all current path points for T-hit tests. Long segments
+    # (junction joins added in pass A bridge 40-60 px point gaps) are
+    # densified so proximity tests behave like segment distance — otherwise
+    # a probe can cross a path between two registered points and miss.
+    # Sổ đăng ký tất cả điểm đường cho kiểm tra va chạm chữ T. Segment dài
+    # (mối nối lượt A bắc qua khe trống điểm 40-60 px) được nội suy dày để
+    # phép thử lân cận hoạt động như khoảng cách tới đoạn thẳng — nếu không,
+    # probe có thể xuyên qua path ở giữa hai điểm đã đăng ký mà không chạm.
+    def _register_dense(x0, y0, x1, y1, tag, step=2.0):
+        d = math.hypot(x1 - x0, y1 - y0)
+        n = int(d / step)
+        for s in range(1, n):
+            t = s / n
+            registry.add(x0 + t * (x1 - x0), y0 + t * (y1 - y0), tag)
+
     registry = PointGrid() # tất cả path hiện tại để kiểm tra va chạm T-connect
     for pi, p in enumerate(paths):
-        for (x, y) in p:
+        for k, (x, y) in enumerate(p):
             registry.add(x, y, pi)
+            if k:
+                _register_dense(p[k - 1][0], p[k - 1][1], x, y, pi)
 
     t_connects = 0
     cap_extends = 0
+    connected_ends = set()  # endpoint đã nối vào path khác (probe / T-connect)
     for ei, (pi, si, x, y) in enumerate(endpoints):
         if ei in resolved:
             continue # nếu endpoint đã được xử lý ở lượt A thì bỏ qua, B xử lý endpoint còn tự do / còn dư
@@ -603,6 +708,37 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
         # Đã chạm đường khác chưa?
         if registry.near(x, y, _T_TOUCH_RADIUS, exclude_tag=pi) is not None:
             continue
+
+        # Straight probe first: a junction-interior end should continue
+        # along its own arm axis into the junction and land on the crossing
+        # path (e.g. the K diagonal reaching the other diagonal / the stem).
+        # The steered ridge walk below can curl around inside a wide
+        # junction blob and miss the 4 px hit corridor entirely.
+        # Thăm dò THẲNG trước: đầu nằm trong junction phải đi tiếp theo đúng
+        # trục nhánh của nó vào junction và chạm path cắt ngang. Ridge walk
+        # có lái bên dưới dễ cuộn vòng trong blob junction rộng và trượt
+        # khỏi hành lang chạm 4 px.
+        probe_hit = None
+        px_, py_ = x, y
+        for _ in range(int(max_walk)):
+            px_ += dx
+            py_ += dy
+            if not _inside(mask, px_, py_, w, h):
+                break
+            hit = registry.near(px_, py_, _T_HIT_RADIUS, exclude_tag=pi)
+            if hit is not None:
+                probe_hit = (hit[1], hit[2])
+                break
+        if probe_hit is not None:
+            # Nối vào ĐÚNG điểm trên path đích (hit trả về điểm gần nhất),
+            # không phải vị trí walker — tránh jog lệch vài px tại mối nối.
+            _append_end(paths[pi], si, probe_hit)
+            registry.add(probe_hit[0], probe_hit[1], pi)
+            _register_dense(x, y, probe_hit[0], probe_hit[1], pi)
+            t_connects += 1
+            connected_ends.add(ei)
+            continue
+        dx0, dy0 = dx, dy  # trục gốc của nhánh — dùng cho bend guard bên dưới
         """
                 | Biến gốc    | Tên dễ hiểu hơn            | Ý nghĩa                               |
         | ----------- | -------------------------- | ------------------------------------- |
@@ -650,10 +786,13 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
                 break
             hit = registry.near(cx, cy, _T_HIT_RADIUS, exclude_tag=pi) # kiểm tra xem có path khác gần điểm hiện tại không, nếu có thì nối vào path đó
             if hit is not None:
-                _append_end(paths[pi], si, (cx, cy)) # nối endpoint hiện tại vào điểm chạm với path khác
-                registry.add(cx, cy, pi) # thêm điểm chạm vào registry để các endpoint khác không nối vào điểm này nữa
+                hx, hy = hit[1], hit[2] # nối vào đúng điểm trên path đích, không phải vị trí walker
+                _append_end(paths[pi], si, (hx, hy))
+                registry.add(hx, hy, pi) # thêm điểm chạm vào registry để các endpoint khác không nối vào điểm này nữa
+                _register_dense(x, y, hx, hy, pi) # nội suy dày đoạn nối để probe của endpoint khác chạm được
                 t_connects += 1
                 connected = True
+                connected_ends.add(ei)
                 break
             if step_c >= stop_dt: #  Nếu clearance tại điểm thử >= stop_dt thì thêm điểm thử vào cap_trail để kéo dài cap
                 cap_trail.append((cx, cy))
@@ -664,15 +803,60 @@ def resolve_junctions(paths, mask, dt, w, h, cap_clearance=_CAP_CLEARANCE_DEFAUL
         - Nhưng có đi thêm được vài điểm hợp lệ
         - Và đoạn đi thêm đủ dài
         """
-        if not connected and cap_trail and \
-                math.hypot(cap_trail[-1][0] - x, cap_trail[-1][1] - y) >= _CAP_EXTEND_MIN:
-            for pt in cap_trail:
-                _append_end(paths[pi], si, pt)
-                registry.add(pt[0], pt[1], pi)
-            cap_extends += 1
+        if not connected and cap_trail:
+            ex, ey = cap_trail[-1]
+            wdist = math.hypot(ex - x, ey - y)
+            # Bend guard: a real cap walk continues roughly along the arm's
+            # own axis toward the stroke tip. A walk that bent far off-axis
+            # curled around inside a junction blob — appending it would draw
+            # a hook, so drop it and leave the end for the topology stage.
+            # Chặn cong: walk đầu nét thật đi gần đúng trục nhánh về mũi nét.
+            # Walk bị bẻ lệch trục nhiều tức là đã cuộn trong blob junction —
+            # append sẽ vẽ ra móc cong, nên bỏ và để tầng topology xử lý đầu này.
+            straight = ((ex - x) * dx0 + (ey - y) * dy0) / wdist if wdist > 1e-9 else 0.0
+            if wdist >= _CAP_EXTEND_MIN and straight >= 0.85:
+                for pt in cap_trail:
+                    _append_end(paths[pi], si, pt)
+                    registry.add(pt[0], pt[1], pi)
+                cap_extends += 1
+
+    # ---- pass C: stitch remaining free ends --------------------------------
+    # A Y-junction of two near-parallel strokes merging (the 6's stem into
+    # its loop) defeats both the straight probe (no crossing) and the ridge
+    # walk (no clearance drop). If a still-free end sits within reach of
+    # another path, connect it straight to the nearest point on that path.
+    # ---- lượt C: khâu các đầu còn tự do -------------------------------------
+    # Junction chữ Y của hai nét gần song song nhập vào nhau (thân số 6 vào
+    # vòng tròn) đánh bại cả probe thẳng (không cắt ngang) lẫn ridge walk
+    # (clearance không giảm). Đầu nào còn tự do mà nằm trong tầm với của
+    # path khác thì nối thẳng vào điểm gần nhất trên path đó.
+    attaches = 0
+    for ei, (pi, si, x, y) in enumerate(endpoints):
+        if ei in resolved or ei in connected_ends:
+            continue
+        # đầu có thể đã được kéo dài bởi cap extension — dùng vị trí hiện tại
+        ex, ey = (paths[pi][0] if si == 0 else paths[pi][-1])
+        hit = registry.near(ex, ey, 1.2 * cap_clearance, exclude_tag=pi)
+        if hit is None:
+            continue
+        _, hx, hy, _ = hit
+        gap = math.hypot(hx - ex, hy - ey)
+        if gap < _T_TOUCH_RADIUS:
+            continue  # đã chạm sẵn
+        d = _end_dir(paths[pi], si)
+        # chỉ nối xuôi theo hướng đầu nhánh — tránh giật ngược/tạt ngang ở tip
+        if (d[0] * (hx - ex) + d[1] * (hy - ey)) / gap < 0.3:
+            continue
+        if not _segment_inside_mask(mask, w, h, ex, ey, hx, hy):
+            continue
+        _append_end(paths[pi], si, (hx, hy))
+        registry.add(hx, hy, pi)
+        _register_dense(ex, ey, hx, hy, pi)
+        attaches += 1
 
     print(f"  Junctions: {corner_joins} corner joins, {through_joins} through joins, "
-          f"{hub_joins} hubs, {t_connects} T-connects, {cap_extends} cap extensions")
+          f"{hub_joins} hubs, {t_connects} T-connects, {cap_extends} cap extensions, "
+          f"{attaches} stitches")
     return paths
 
 
@@ -747,14 +931,44 @@ def _path_crossing_hubs(paths, merge_radius=_PATH_CROSSING_RADIUS):
     Kiểm tra từng đoạn của path A có cắt từng đoạn của path B không.
     Nếu cắt nhau → lưu giao điểm vào hits.
     """
+    # Bucket segments into a coarse grid: two segments can only intersect if
+    # their bounding boxes share a cell, so only same-cell pairs are tested.
+    # This replaces the old all-pairs sweep (O(S^2) _seg_intersect calls).
+    # Gom segment vào lưới thô: hai đoạn chỉ có thể cắt nhau nếu bbox của
+    # chúng chung ô lưới, nên chỉ cần thử các cặp cùng ô.
+    _CELL = 64.0
+    segs = []  # (path_idx, a, b) — global index tăng dần theo path rồi theo đoạn
+    buckets = defaultdict(list)
+    for pi, path in enumerate(paths):
+        for a, b in _segments(path):
+            si = len(segs)
+            segs.append((pi, a, b))
+            gx0, gx1 = sorted((int(a[0] // _CELL), int(b[0] // _CELL)))
+            gy0, gy1 = sorted((int(a[1] // _CELL), int(b[1] // _CELL)))
+            for gy in range(gy0, gy1 + 1):
+                for gx in range(gx0, gx1 + 1):
+                    buckets[(gx, gy)].append(si)
+
+    candidate_pairs = set()
+    for cell in buckets.values():
+        for u in range(len(cell)):
+            su = cell[u]
+            pu = segs[su][0]
+            for v in range(u + 1, len(cell)):
+                sv = cell[v]
+                if pu != segs[sv][0]:
+                    candidate_pairs.add((su, sv) if su < sv else (sv, su))
+
     hits = []
-    for i in range(len(paths)):
-        for j in range(i + 1, len(paths)):
-            for a1, a2 in _segments(paths[i]):
-                for b1, b2 in _segments(paths[j]):
-                    pt = _seg_intersect(a1, a2, b1, b2)
-                    if pt is not None:
-                        hits.append(pt)
+    # Sắp theo (path_i, path_j, seg_a, seg_b) = đúng thứ tự duyệt của bản
+    # brute-force cũ, nên hits (và bước cluster sau nó) giữ nguyên kết quả.
+    for si, sj in sorted(candidate_pairs,
+                         key=lambda p: (segs[p[0]][0], segs[p[1]][0], p[0], p[1])):
+        _, a1, a2 = segs[si]
+        _, b1, b2 = segs[sj]
+        pt = _seg_intersect(a1, a2, b1, b2)
+        if pt is not None:
+            hits.append(pt)
 
     # Endpoints from different paths that meet at a junction often cluster
     # without sharing an exact segment intersection (caps stop short).

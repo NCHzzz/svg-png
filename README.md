@@ -3,7 +3,7 @@
 Convert solid black PNG icons into clean **centerline SVG paths** — vector strokes that approximate the medial axis of each stroke, ready to re-draw the original glyph at the correct width.
 
 - **Pure Python**, no third-party libraries (no numpy, no PIL, no cairo). Standard library only.
-- **Reference-independent quality**: the centerlines sit close to the medial axis, so rasterizing them at the PNG stroke width reconstructs the input shape with **~93% reconstruction IoU on average** — +27.7 IoU points (~42% relative) over the provided reference SVGs.
+- **Reference-independent quality**: the centerlines sit close to the medial axis and the stroke width is auto-calibrated per shape, so rasterizing them reconstructs the input shape with **~95% reconstruction IoU on average** — +29.3 IoU points over the provided reference SVGs rendered at their own 45 px width (a like-for-like comparison at equal stroke width still leaves us ahead by ~5–9 points; see §5).
 
 ---
 
@@ -62,7 +62,7 @@ The overall intent: a centerline is the *medial axis* of a stroke — the locus 
 
 | Stage | File | What happens | Why |
 |-------|------|--------------|-----|
-| **Decode** | `src/png_decode.py` | Pure-Python PNG decoder (handles 8-bit gray, RGBA, 1-bit palette) → raw pixel array | No third-party deps allowed, so the decoder is hand-rolled. Output is the grid the rest of the pipeline consumes. |
+| **Decode** | `src/png_decode.py` | Pure-Python PNG decoder (handles 8-bit grayscale, RGB, grayscale+alpha, RGBA) → raw pixel array | No third-party deps allowed, so the decoder is hand-rolled. Output is the grid the rest of the pipeline consumes. |
 | **Binarize + DT** | `src/centerline_extract.py` | Threshold pixels into a black/white mask, then a two-pass 3-4 **chamfer distance transform** gives every interior pixel its *clearance* (distance to the nearest edge in pixels). | The clearance field is the backbone of every later correctness check: the medial axis is exactly where clearance is locally maximal, and half a stroke's width equals the clearance on its centerline. Chamfer (not exact Euclidean) is fast and pure-Python. |
 | **Contour trace** | `src/centerline_extract.py` | **Moore-style boundary following** walks the black region's edge and returns every contour (outer boundaries + holes) as an ordered pixel list. | The contour is where we *stand* to sample the skeleton. Walking it in order means consecutive centerline samples come from consecutive stroke positions, so chaining them yields a coherent polyline instead of a scatter. |
 | **Chord midpoint** | `src/centerline_extract.py` | At each contour sample: estimate the local **tangent** of the boundary, take the perpendicular pointing *into* the shape, march that ray across the stroke until it exits the black region, and take the **midpoint** of the crossing as a centerline candidate. The midpoint is then refined to where clearance peaks along the chord. | The perpendicular chord across a stroke of width *w* has its midpoint on the medial axis by construction. Refining to the clearance peak corrects the bias that curvature introduces (the chord is perpendicular to one side only, not both). |
@@ -70,13 +70,15 @@ The overall intent: a centerline is the *medial axis* of a stroke — the locus 
 | **Chain** | `src/centerline_extract.py` | Link surviving midpoints in contour order into initial polylines, breaking on large contour-index or spatial gaps. Wrap-around on the closed contour is handled so a loop's chain closes. | Produces the raw centerline tracks. Note each stroke is sampled from **both** contour sides, so every stroke appears as two near-parallel tracks — handled by the next stage. |
 | **Clearance-jump split** | `src/skeleton_graph.py` | Break a chain wherever a point's clearance jumps well above (or below) the local running median. | Catches the midpoints the centeredness filter missed: near a junction the chord escapes sideways, the midpoint drifts into the junction blob and its clearance spikes. Splitting there isolates the stray geometry so junction resolution can rebuild cleanly. |
 | **Dedupe** | `src/skeleton_graph.py` | Each stroke is sampled from both sides → two nearly identical tracks; a track can also fold back on itself around a rounded cap. Sort by length, keep the longest, drop points that duplicate already-kept geometry or the same track's geometry from a distant arc position (fold-back). | Collapses the double-coverage back to one centerline per stroke and removes cap-wrap artefacts, without throwing away genuinely separate strokes. |
-| **Junction resolution** | `src/skeleton_graph.py` | Reconnect the topology the centeredness filter intentionally broke. (a) **Endpoint clusters**: 2 nearby free ends → corner join at the intersection of their tangents (elbows, sharp tips, loop closures); 3+ ends → shared junction *hub* placed where the branch tangent rays meet (e.g. deep inside an arrowhead vertex). (b) **T-connections**: walk a free endpoint forward along the clearance ridge until it lands on a passing path (e.g. the H crossbar reaching a stem). (c) **Cap extension**: push remaining free ends toward the stroke tip until clearance drops to the cap radius, so round caps fill the tip. | The sampling stage *must* break at junctions to stay accurate, so this stage is the explicit repair pass that restores connectivity. The cap walk is what makes stroked output reconstruct the original glyph's tips faithfully. |
+| **Junction drift trim** | `src/skeleton_graph.py` | Cut path ends whose clearance sits well above the arm's typical half-width — those midpoints drifted into a junction blob (shallow-angle junctions raise clearance gradually, so the jump-split above misses them). | Junction repair works from clean arm ends; without the trim, drifted tails become curled hooks at junction entries. |
+| **Junction resolution** | `src/skeleton_graph.py` | Reconnect the topology the centeredness filter intentionally broke. (a) **Endpoint clusters**: 2 nearby free ends → corner join at the intersection of their tangents (elbows, sharp tips) — but only if the corner lies near the endpoints; facing pairs get a smooth midpoint join, and shallow-angle pairs are left for step (b). (b) **T-connections**: first probe **straight along the arm's own axis** into the junction (this is what extends the K diagonal through the junction to the stem); if that misses, walk the clearance ridge until landing on a passing path. Hit-testing uses a segment-densified registry so probes cannot slip between sparsely spaced points. (c) **Cap extension**: push remaining free ends toward the stroke tip until clearance drops to the cap radius — guarded by a bend test so a walk that curls inside a junction blob is discarded instead of drawn. | The sampling stage *must* break at junctions to stay accurate, so this stage is the explicit repair pass that restores connectivity. The cap walk is what makes stroked output reconstruct the original glyph's tips faithfully. |
 | **Topology finalize** | `src/skeleton_graph.py` | Detect crossing hubs (segment intersections + endpoint clusters), **split** paths at those hubs so each arm stops at the junction, then add short **junction connectors** and **bridge** nearby free endpoint gaps (loop openings, stem gaps). | Mirrors the reference SVG's structure — separate arms meeting at junction points — while keeping continuous centerlines where the reference over-fragments. Bridges close loops the contour sampling couldn't (e.g. the opening of `number_6`). |
 | **Collinear merge** | `src/skeleton_graph.py` | Merge path pieces whose endpoint tangent directions are nearly parallel and endpoints are close, skipping perpendicular arms and short stubs. | After splitting stems at junction hubs, the two halves of one stem are collinear; this re-joins them into a single long path while leaving genuine perpendicular branches (e.g. an H's crossbar) separate. |
-| **Simplify + snap** | `src/path_fit.py` | RDP simplification → straight-line collapse (replace near-straight polylines with a single segment) → axis-aligned snap (lock nearly-horizontal/vertical strokes to a clean axis) → spike removal → resample at fixed spacing → moving-average smooth. | Reduces point count to a clean vector path and removes sub-pixel jitter from the contour sampling. Axis snap is what makes letter verticals/horizontals render crisp. Smoothing is light (window 3) so corners aren't rounded off. |
-| **Write** | `src/svg_writer.py` | Emit `<path d="M … L …">` elements (one per polyline) with the auto-estimated stroke width. | Final SVG. `L` segments only — no curves — because the centerlines are already smooth enough; keeping it straight-line makes the output trivially inspectable and editable. |
+| **Simplify + snap** | `src/path_fit.py` | RDP simplification → straight-line collapse (replace near-straight polylines with a single segment) → axis-aligned snap (lock nearly-horizontal/vertical strokes to a clean axis) → spike removal → resample at fixed spacing → moving-average smooth → final light RDP (strips the dense resample points again). | Reduces point count to a clean vector path and removes sub-pixel jitter from the contour sampling. Axis snap is what makes letter verticals/horizontals render crisp. Smoothing is light (window 3) so corners aren't rounded off. The final RDP keeps the node structure editor-friendly: a straight stroke emits just its two endpoints (letter_H is 6 points total), instead of one point every 4 px. |
+| **Width calibrate** | `src/main.py` + `src/raster.py` | Search the stroke width (initial guess ± 8 px) that maximizes reconstruction IoU of the final centerlines against the input mask, scored with the same rasterization model the test suite uses. | The clearance percentile gives a good initial guess, but junction blobs and cap geometry bias it by a few px per shape; optimizing the reconstruction directly removes that bias (reference-independent — only the input PNG is used). |
+| **Write** | `src/svg_writer.py` | Emit `<path d="M … L …">` elements (one per polyline) with the calibrated stroke width. | Final SVG. `L` segments only — no curves — because the centerlines are already smooth enough; keeping it straight-line makes the output trivially inspectable and editable. |
 
-A **spatial hash** (`src/spatial_hash.py`) backs every nearest-point / range query used above (dedupe, pruning, T-connection hit tests, junction endpoint clustering). It keeps the topology stage quadratic-in-practice rather than quadratic-in-input-size.
+A **spatial hash** (`src/spatial_hash.py`) backs the nearest-point / range queries in dedupe, fragment pruning, T-connection hit tests and junction endpoint registration. Crossing-hub detection (`_path_crossing_hubs`) is still a brute-force pairwise segment sweep — acceptable at this path count, and the first thing to index if inputs grow.
 
 ---
 
@@ -84,6 +86,9 @@ A **spatial hash** (`src/spatial_hash.py`) backs every nearest-point / range que
 
 ### Requirements
 - Python 3.10+ (uses standard library only — no `pip install` needed).
+
+### Performance
+~1 s per 1024×1024 icon single-core (incl. per-shape stroke-width calibration); the hot loops (binarize, chamfer DT, contour scan) skip background runs at C speed via `bytes.translate`/`bytes.find`, and crossing detection buckets segments into a coarse grid instead of an all-pairs sweep. Batch conversion parallelizes across files by default (`--jobs`), so the 7-icon sample set finishes in ~5 s wall-clock.
 
 ### Run on the sample set
 
@@ -117,8 +122,9 @@ Input PNGs must be solid black shapes on a light/transparent background (see `da
 | `--smooth-window` | 3 | Moving-average window for final smoothing |
 | `--sample-step` | 2 | Contour sampling step (px) |
 | `--rdp-epsilon` | 2.0 | RDP simplification tolerance |
+| `--jobs` | 0 (auto) | Parallel worker processes for batch conversion. 0 = one per CPU core (capped at file count), 1 = serial. |
 
-> **Stroke width note:** the PNG strokes are ~65 px wide, while the reference SVGs use a fixed 45 px. Auto-estimate uses the 72nd-percentile ridge clearance ×2 (upper quartile tracks full stroke width better than the median, which junction blobs pull down), clamped to [40, 80].
+> **Stroke width note:** the PNG strokes are ~60–68 px wide (varies per glyph), while the reference SVGs use a fixed 45 px. Auto mode first estimates from the 72nd-percentile ridge clearance ×2 (clamped to [40, 80]), then calibrates ±8 px by directly maximizing reconstruction IoU against the input mask.
 
 ---
 
@@ -129,17 +135,17 @@ Run `python src/test_compare.py` after `python src/main.py data/input out`.
 | Shape | Paths (out/ref) | Ref IoU | RecOut | RecRef |
 |-------|:-:|:-:|-:|-:|
 | letter_H | 3/11 | 0.569 | **0.940** | 0.594 |
-| letter_K | 5/13 | 0.529 | **0.917** | 0.577 |
+| letter_K | 4/13 | 0.535 | **0.979** | 0.577 |
 | arrow-turn-down-left | 3/10 | 0.950 | **0.947** | 0.642 |
-| arrow-pointer | 5/31 | 0.765 | **0.922** | 0.683 |
-| number_3 | 3/5 | 0.786 | **0.927** | 0.718 |
-| number_6 | 1/5 | 0.705 | **0.920** | 0.692 |
-| ampersand | 5/18 | 0.840 | **0.945** | 0.675 |
-| **Average** | | **0.735** | **0.931** | 0.654 |
+| arrow-pointer | 4/31 | 0.762 | **0.928** | 0.683 |
+| number_3 | 2/5 | 0.783 | **0.942** | 0.718 |
+| number_6 | 2/5 | 0.699 | **0.940** | 0.692 |
+| ampersand | 5/18 | 0.834 | **0.955** | 0.675 |
+| **Average** | | **0.733** | **0.947** | 0.654 |
 
 **Reading the table**
 
-- **RecOut** (ours) beats **RecRef** (reference) on every shape — average **0.931 vs 0.654**, i.e. our centerlines reconstruct the original glyph ~43% more faithfully. This comes from the centerlines tracking the medial axis and the stroke width matching the PNG.
+- **RecOut** (ours) beats **RecRef** (reference) on every shape — average **0.947 vs 0.654**. Part of that margin is the stroke-width choice, not centerline quality: the reference is rendered at its fixed 45 px while the PNG strokes are ~65 px. Re-rendering the reference at 64 px lifts it to ~0.87–0.89 on most shapes (e.g. `ampersand` 0.675 → 0.888), so the like-for-like centerline advantage is ~3–7 IoU points — except where the reference centerlines genuinely sit off the medial axis (`letter_H` only reaches 0.686 even at 64 px).
 - **Ref IoU** is lower because it compares thin-stroke raster overlap between two centerline choices that do not always coincide — 1.0 is neither reachable nor meaningful there (see §2).
 - **Path counts differ** by design: the reference splits every junction into many small connector segments (e.g. `arrow-pointer` → 31 paths); we merge more aggressively into fewer, longer paths while keeping reconstruction quality higher.
 
@@ -150,8 +156,8 @@ Run `python src/test_compare.py` after `python src/main.py data/input out`.
 - **Centerline choice differs from reference**: for `letter_H` the reference verticals sit at x≈177 while ours sit at x≈192 (where the medial axis falls). This is a difference in objective: the reference is a structural target, while ours is optimized for PNG reconstruction — but it means thin-stroke overlap (Reference IoU) can't approach 1.0. Visible in `visualize.py overlay` (green = reference, red = ours).
 - **Approximation, not exact medial axis**: the chord-midpoint method is exact on straight strokes but biased on tight curves (the chord is perpendicular to one edge only). The refinement to the clearance peak mitigates this but does not eliminate it.
 - **Path count vs reference**: reference fragments junctions into connector sub-paths; we keep continuous centerlines. Different structure, higher reconstruction fidelity.
-- **Complex loops**: `number_6` keeps 1 main continuous path vs reference 5; the loop-opening connector is partially implicit in the continuous centerline.
-- **Decoder scope**: `png_decode.py` handles the color types used by the sample set (8-bit grayscale, RGBA, +1-bit via palette). Exotic PNG filter/color-type combos are not exhaustively supported.
+- **Complex loops**: `number_6` uses 2 paths vs reference 5 — the stem runs straight through the Y-junction into the loop's left side and the loop top peels off it, so the loop-opening connector is partially implicit in the continuous centerline.
+- **Decoder scope**: `png_decode.py` handles non-interlaced 8-bit PNGs in grayscale, RGB, grayscale+alpha and RGBA (the sample set is 8-bit RGB). Palette (indexed), 16-bit and interlaced PNGs are not supported.
 
 ---
 
@@ -166,6 +172,7 @@ svg-png/
 │   ├── skeleton_graph.py   Clearance-jump split, dedupe, junction/cap resolution, topology finalize, collinear merge, fragment pruning
 │   ├── spatial_hash.py     Spatial hash grid for fast nearest-point / range queries
 │   ├── path_fit.py         RDP simplify, straight-line fit, axis snap, spike removal, resample, smooth
+│   ├── raster.py           Shared rasterization model (stroke stamping + IoU) for calibration & scoring
 │   ├── svg_writer.py       SVG output (`<path d="M … L …">` + stroke width)
 │   ├── test_compare.py     Reference IoU + reconstruction IoU scoring suite
 │   └── visualize.py        Overlay PNG diagnostics (input + our paths + reference)

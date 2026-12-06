@@ -121,71 +121,9 @@ def path_to_points(d_string, step=2.0):
     return pts
 
 
-def rasterize_polylines(polylines, width=256, height=256, stroke_width=11):
-    """
-    Rasterize a list of polylines to a binary grid.
-    Uses Bresenham-like line drawing with stroke width.
-    """
-    grid = bytearray(width * height)
-    for poly in polylines:
-        _draw_polyline(grid, poly, width, height, stroke_width)
-    return grid
-
-
-def _draw_polyline(grid, points, width, height, stroke_width):
-    sw = stroke_width
-
-    if len(points) == 1:
-        points = [points[0], points[0]]
-
-    for i in range(1, len(points)):
-        x0, y0 = points[i-1]
-        x1, y1 = points[i]
-
-        # Scale from 1024 to grid size
-        sx0 = x0 * width / 1024.0
-        sy0 = y0 * height / 1024.0
-        sx1 = x1 * width / 1024.0
-        sy1 = y1 * height / 1024.0
-
-        # Draw thick line (simplified: fill rect around each segment point)
-        dist = math.sqrt((sx1-sx0)**2 + (sy1-sy0)**2)
-        steps = max(1, int(dist))
-        for s in range(steps + 1):
-            t = s / max(steps, 1)
-            cx = sx0 + t * (sx1 - sx0)
-            cy = sy0 + t * (sy1 - sy0)
-            # Draw circle of radius sw/2
-            r = sw / 2.0
-            for dy in range(-int(r)-1, int(r)+2):
-                for dx in range(-int(r)-1, int(r)+2):
-                    if dx*dx + dy*dy <= r*r:
-                        gx = int(cx + dx)
-                        gy = int(cy + dy)
-                        if 0 <= gx < width and 0 <= gy < height:
-                            grid[gy * width + gx] = 1
-
-    return grid
-
-
-def compute_similarity(grid1, grid2):
-    """Compute IoU and Dice score between two binary grids."""
-    total = len(grid1)
-    intersection = sum(1 for i in range(total) if grid1[i] and grid2[i])
-    union = sum(1 for i in range(total) if grid1[i] or grid2[i])
-    both = sum(grid1) + sum(grid2)
-
-    if union == 0:
-        iou = 1.0
-    else:
-        iou = intersection / union
-
-    if both == 0:
-        dice = 1.0
-    else:
-        dice = 2 * intersection / both
-
-    return iou, dice
+# Rasterization + similarity live in raster.py, shared with the pipeline's
+# stroke-width calibration so both measure with the exact same model.
+from raster import rasterize_polylines, compute_similarity
 
 
 def _mask_grid(name, size=256):
@@ -277,7 +215,7 @@ def test_one_shape(name):
     ref_eps = get_endpoints(ref_paths)
     out_eps = get_endpoints(out_paths)
 
-    # Count how many output endpoints are within 10px of reference endpoints
+    # Count how many output endpoints are within 15px of reference endpoints
     matched = 0
     for (ox, oy) in out_eps:
         for (rx, ry) in ref_eps:
